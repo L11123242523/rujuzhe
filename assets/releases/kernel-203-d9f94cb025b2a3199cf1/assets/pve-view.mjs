@@ -1,0 +1,512 @@
+import {tiles, edges} from './rules-kernel/board-data.js';
+import {createPlayback, describePrompt} from './pve-presentation.mjs';
+import {choiceText, dieText, rejectionText, requestText} from './pve-text.mjs';
+
+const $ = id => document.getElementById(id);
+const put = (id, value) => { const el = $(id); if (el) el.textContent = value; };
+const note = text => presentToast(text, 'warn');
+const response = request => !request.purpose || request.purpose.endsWith('-response');
+const sourceNames = {hand: '手牌', faceDown: '盖伏', permanent: '场上', graveyard: '墓地', character: '角色'};
+const actionNames = {core: '核心升级', recoverPermanent: '回收永续', purge: '清除', initiative: '先机', lyrExchange: '献抽',
+  edwardBreak: '破坏永续', graveTop: '取回墓地牌', rioForce: '强制使用', rioSwap: '换队长', artisan: '巧匠',
+  supplier: '回收供给者', tomaDeclare: '冬马宣告', lilyRecover: '莉莉回收', phoneBuy: '支付 500 金币购买次数',
+  useCard: '确认使用', setCard: '盖放'};
+const choiceLabels = {skip: '放弃', stay: '留站', yes: '确认参加', no: '放弃', heads: '正面', tails: '反面',
+  a: '自己', b: '对手', top: '牌组顶', bottom: '牌组底'};
+const upgradeLabels = {crit: '暴击率 +7%', regeneration: '自然回复音韵 +10%', attack: '攻击力 +1',
+  defense: '防御值 +1', sync: '回复3点同步值', rhythm: '回复1点音韵值'};
+
+function button(label, click, style = '') {
+  const node = document.createElement('button');
+  node.type = 'button'; node.className = `modal-btn ${style}`;
+  node.textContent = label; node.onclick = click;
+  return node;
+}
+
+function cardArt(card) {
+  const img = document.createElement('img');
+  img.src = card.image_url; img.alt = card.name;
+  img.draggable = false;
+  return img;
+}
+
+function cardNode(card, className, click, artOnly = false) {
+  const node = document.createElement('div');
+  node.className = className;
+  if (click) {
+    node.tabIndex = 0; node.onclick = click;
+    node.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); click(event); } };
+  }
+  node.title = card?.name ?? '盖伏卡';
+  if (card?.image_url) node.append(cardArt(card));
+  if (card && !artOnly) {
+    const title = document.createElement('span'); title.className = 'hand-card-name'; title.textContent = card.name;
+    node.append(title);
+  }
+  if (card) node.oncontextmenu = event => { event.preventDefault(); showCardDetail(card); };
+  return node;
+}
+
+export function createView(port, book, deck, submit, answer, wake, from = 0, viewer = 'a', history = []) {
+  const originals = [], initial = port.view();
+  const otherSeat = viewer === 'a' ? 'b' : 'a';
+  const dock = document.createElement('div');
+  dock.className = 'pve-chain-dock';
+  const effects = document.createElement('div');
+  effects.className = 'pve-effect-rack';
+  document.querySelector('.player-status-bar').after(effects, dock);
+  const mounts = ['chainBar', 'chainStackAnim', 'resolveTimeline', 'p1BuffBar', 'p2BuffBar'].map(id => {
+    const node = $(id), parent = node.parentNode, next = node.nextSibling;
+    if (!id.endsWith('BuffBar')) {
+      dock.append(node);
+      return () => parent.insertBefore(node, next);
+    }
+    const row = document.createElement('div'), name = document.createElement('strong'), detail = document.createElement('div');
+    row.className = 'pve-effect-row'; name.textContent = id === 'p1BuffBar' ? '你的效果' : '对手效果';
+    detail.className = 'pve-effect-detail'; detail.hidden = true;
+    const old = [...node.childNodes], classes = node.className;
+    row.append(name, node, detail); effects.append(row);
+    return () => { node.replaceChildren(...old); node.className = classes; parent.insertBefore(node, next); };
+  });
+  const fx = createPlayback(book, initial, wake, from, port.panels(), viewer, history);
+  let cursor = from, current, selected = [], currentList, pending = new Set(), view = initial, actions = [];
+  const idle = () => fx.idle() && port.events(cursor).cursor === cursor;
+  const visibleRequest = () => fx.painted(port.barrier()) ? port.request() : null;
+  const close = id => $(id).classList.remove('active');
+  const open = id => $(id).classList.add('active');
+  const bind = (node, click) => { if (node) { originals.push([node, node.onclick]); node.onclick = click; } };
+  const bindContext = (id, handler) => {
+    const node = $(id), original = node.oncontextmenu;
+    restoreContext.push(() => { node.oncontextmenu = original; });
+    node.oncontextmenu = event => { event.preventDefault(); handler(); };
+  };
+  const restoreContext = [];
+  const bindId = (id, click) => bind($(id), click);
+  const find = selector => document.querySelector(selector);
+  const available = (kind, id) => actions.find(action => action.kind === kind && action.instanceId === id);
+  const get = card => book.get(card?.definitionId);
+  const ownSource = id => ['hand', 'faceDown', 'permanent', 'graveyard', 'inUse']
+    .find(key => view.sides[viewer][key]?.some(card => card.id === id));
+  const describeAction = action => actionNames[action.kind] ?? action.kind;
+  const announce = message => presentToast(message, 'info');
+
+  function sendChoice(payload) {
+    const request = port.request();
+    if (!request || request.id !== current?.id || pending.has(request.id)) return;
+    pending.add(request.id);
+    Promise.resolve(answer({requestId: request.id, ...payload})).then(result => {
+      if (result.kind === 'rejected') note(rejectionText(result.reason));
+    }).catch(error => note(error.message)).finally(() => { pending.delete(request.id); });
+  }
+  function list(title, cards, activate) {
+    put('cardListTitle', `${title}（${cards.length} 张）`);
+    const content = $('cardListContent');
+    content.replaceChildren();
+    const grid = document.createElement('div');
+    grid.style.cssText = 'display:flex;flex-wrap:wrap;gap:10px';
+    for (const item of cards) {
+      const card = get(item), node = cardNode(card, 'card-list-item', () => showCardDetail(card));
+      node.style.cssText = 'width:130px;padding:8px;cursor:pointer';
+      node.querySelector('img')?.setAttribute('style', 'width:100%;display:block');
+      if (!card) node.textContent = '未公开';
+      const action = activate && !port.request() && available('useCard', item.id);
+      if (action) {
+        const trigger = button('发动 SP', event => { event.stopPropagation(); currentList = null; close('cardListModal'); submit(action); });
+        trigger.dataset.sp = '1'; node.append(trigger);
+      }
+      grid.append(node);
+    }
+    content.append(grid); open('cardListModal');
+  }
+  function zone(seat, key, title) {
+    currentList = () => list(title, key === 'deck' ? deck.map(definitionId => ({definitionId}))
+      : key === 'publicGraveyard' ? [...view.sides[viewer][key], ...view.sides[otherSeat][key]] : view.sides[seat][key], seat === viewer && key === 'graveyard');
+    currentList();
+    if (seat === viewer && ['graveyard', 'removed'].includes(key)) {
+      $('cardListContent').prepend(button(key === 'graveyard' ? '移出区' : '墓地', () => {
+        if (key === 'graveyard') zone(viewer, 'removed', '移出游戏区'); else zone(viewer, 'graveyard', '墓地');
+      }));
+    }
+  }
+
+  function useMenu(entity) {
+    const card = get(entity), legal = actions.filter(action => action.instanceId === entity.id);
+    if (!card || !legal.length || port.request()) { showCardDetail(card); return; }
+    put('modalTitle', '使用卡牌'); put('modalCardName', card.name);
+    put('modalCardEffect', card.effect ?? card.text ?? '');
+    $('modalInputArea').replaceChildren();
+    $('cardModalContent').replaceChildren(...(card.image_url ? [cardArt(card)] : []));
+    $('cardModalContent').querySelector('img')?.setAttribute('style', 'max-width:180px;width:100%');
+    const bar = find('#cardModal .modal-buttons');
+    for (const node of bar.children) if (!node.dataset.localAction) node.hidden = true;
+    bar.querySelectorAll('[data-local-action]').forEach(node => node.remove());
+    const options = legal.map(action => button(action.free ? '免费发动' : describeAction(action), () => {
+      close('cardModal'); submit(action);
+    }, 'modal-btn-confirm'));
+    options.push(button('取消', () => close('cardModal'), 'modal-btn-cancel'));
+    for (const node of options) { node.dataset.localAction = '1'; bar.append(node); }
+    open('cardModal');
+  }
+
+  function requestLabel(option) {
+    const card = book.get(option.definitionId) ?? (option.response?.kind === 'effect' ? requestCard(option) : undefined)
+      ?? (current?.key === '命运之回声:破坏' ? get(view.sides[option.seat]?.permanent?.find(card => card.id === option.id)) : undefined);
+    if (card) return card.name + responseHint(option);
+    const target = option.targetSeat ?? (option.id === 'a' || option.id === 'b' ? option.id : null);
+    if (target) return target === viewer ? '自己' : '对手';
+    if (option.tileId !== undefined) return `${option.tileId} 号 · ${tiles[option.tileId].name}`;
+    if (option.anchorId !== undefined) {
+      const transfer = edges.filter(pair => pair.includes(option.anchorId)).length > 2;
+      return `${transfer ? '经转乘站' : '前往站点'} ${option.anchorId}`;
+    }
+    return (current?.key === '升级:奖励' ? upgradeLabels[option.id] : undefined)
+      ?? choiceText(current, option, current?.options?.indexOf(option));
+  }
+  function responseHint({response}) {
+    if (!response) return '';
+    if (response.kind === 'effect') return ` · 无效 C${response.order}`;
+    return ` · C${response.order} ${response.seat === viewer ? '你的' : '对手的'}${response.kind === 'damage' ? '承伤' : '移动'}`;
+  }
+  function requestCard(option) {
+    if (!option) return null;
+    if (option.definitionId) return book.get(option.definitionId);
+    if (option.sourceId) {
+      const zone = ownSource(option.sourceId);
+      return get(view.sides[viewer][zone]?.find(card => card.id === option.sourceId));
+    }
+    return null;
+  }
+  function requestView(request, ctx) {
+    if (request?.id === current?.id) return;
+    current = request; selected = [];
+    fx.makeRoom(!!request);
+    $('choiceModal').classList.toggle('pve-upgrade-prompt', request?.key === '升级:奖励');
+    for (const id of ['timingModal', 'choiceModal', 'targetSelectModal']) close(id);
+    $('choiceModal').classList.remove('pve-route-prompt');
+    fx.map([], undefined);
+    if (!request) return;
+    currentList = null; close('cardListModal'); close('cardModal');
+    const responseOffer = response(request), target = request.purpose === 'effect-target';
+    const panel = responseOffer ? 'timingModal' : target ? 'targetSelectModal' : 'choiceModal';
+    const content = $(responseOffer ? 'timingOptions' : target ? 'targetSelectOptions' : 'choiceButtons');
+    const locationKey = request.key ?? '';
+    const route = locationKey.startsWith('交通:剩余');
+    const mapChoice = route || ['机场:目的格', '霞:免费下车点'].includes(locationKey);
+    const locationTitle = {'机场:参与': '机场 · 500 金币换取下次自己主要阶段 1 的瞬移资格',
+      'GAME:参与': 'GAME · 500 金币，猜中抽两张', 'GAME:硬币': 'GAME · 请选择正面或反面',
+      '交通:上车': '公共交通 · 200 金币，投四面骰', '机场:目的格': '机场 · 选择目的格或放弃'};
+    const title = responseOffer ? describePrompt(request, ctx, book, viewer)
+      : route ? `站点 ${view.sides[viewer].position.id} · ${locationKey.split(':')[1]} 步` : (locationTitle[locationKey] ?? requestText(request, book));
+    $('choiceModal').classList.toggle('pve-route-prompt', mapChoice);
+    put(responseOffer ? 'timingQuestion' : target ? 'targetSelectTitle' : 'choiceTitle', title);
+    if (responseOffer) {
+      put('timingTitle', '连锁询问'); put('timingEffectName', ''); put('timingEffectDesc', '');
+      $('timingEffectName').parentElement.hidden = true;
+    }
+    else if (target) { put('targetSelectCardName', ''); put('targetSelectDesc', ''); }
+    else { put('choiceCardName', ''); put('choiceCardEffect', ''); }
+    const cancel = find('#targetSelectModal .modal-btn-cancel'); cancel.hidden = true;
+    content.replaceChildren();
+    content.style.flexDirection = 'column';
+    if (request.purpose === 'dice-values') {
+      const selects = request.dice.map((die, index) => {
+        const label = document.createElement('label'), select = document.createElement('select');
+        label.textContent = dieText(die, index);
+        select.replaceChildren(...Array.from({length: die.faces}, (_, i) => new Option(String(i + 1), String(i + 1))));
+        select.value = String(die.point); label.append(select); content.append(label);
+        return {dieId: die.dieId, select};
+      });
+      content.append(button('确认点数', () => sendChoice({kind: 'dice-values', rollId: request.rollId, revision: request.revision,
+        values: selects.map(({dieId, select}) => ({dieId, value: Number(select.value)}))}), 'modal-btn-confirm'));
+      open(panel); return;
+    }
+    const confirm = button(responseOffer ? '发动效果' : '确认选择', () => {
+      if (responseOffer) sendChoice({kind: 'select', candidateId: selected[0]});
+      else if (target) sendChoice({kind: 'target', targetId: selected[0]});
+      else sendChoice({kind: 'choose', choices: [...selected]});
+    }, 'modal-btn-confirm');
+    const group = document.createElement('div'), foot = document.createElement('div');
+    group.style.cssText = responseOffer ? 'max-height:min(34vh,260px);overflow:auto;display:grid;gap:6px;padding:4px'
+      : 'max-height:45vh;overflow:auto;display:grid;gap:8px;padding:4px';
+    foot.className = 'modal-buttons';
+    if (responseOffer) {
+      group.className = 'pve-timing-candidates';
+      foot.style.cssText = 'position:sticky;bottom:0;padding-top:5px;background:#171c31';
+    }
+    const limit = responseOffer || target ? 1 : request.max;
+    const min = responseOffer || target ? 1 : request.min;
+    const options = new Map();
+    const selectOption = option => {
+      if (selected.includes(option.id)) selected = selected.filter(id => id !== option.id);
+      else if (limit === 1) selected = [option.id];
+      else if (selected.length < limit) selected = [...selected, option.id];
+      for (const [id, node] of options) {
+        const index = selected.indexOf(id);
+        node.style.outline = index < 0 ? '' : '2px solid #feca57';
+        node.dataset.order = index < 0 ? '' : String(index + 1);
+        node.setAttribute('aria-pressed', String(index >= 0));
+      }
+      put('localPveChosen', selected.map((id, index) => (index + 1) + '. ' + requestLabel(request.options.find(item => item.id === id))).join(' · '));
+      if (option.tileId !== undefined && selected.includes(option.id)) put('localPveChosen', `${requestLabel(option)} · 落点效果：${option.landing ?? tiles[option.tileId].name}`);
+      confirm.disabled = selected.length < min;
+    };
+    const groups = new Map();
+    for (const option of request.options) {
+      const source = responseOffer ? option.sourceZone ?? ownSource(option.sourceId) ?? 'character' : '';
+      if (!groups.has(source)) groups.set(source, []);
+      groups.get(source).push(option);
+    }
+    for (const [source, rows] of groups) {
+      if (responseOffer) {
+        const title = document.createElement('strong'); title.textContent = sourceNames[source] ?? '可响应效果'; group.append(title);
+      }
+      const row = document.createElement('div'); row.style.cssText = 'display:flex;flex-wrap:wrap;justify-content:center;gap:8px';
+      for (const option of rows) {
+        const card = requestCard(option), label = card ? card.name + responseHint(option)
+          : (option.id.startsWith('off:') ? '下车 · ' : '') + requestLabel(option);
+        const entry = button(label, () => selectOption(option), 'modal-btn-cancel');
+        entry.dataset.option = option.id;
+        if (card?.image_url) {
+          const img = cardArt(card); img.style.cssText = 'width:clamp(55px,12vh,88px);max-width:100%;display:block;margin:auto;border-radius:4px';
+          entry.prepend(img);
+          entry.oncontextmenu = event => { event.preventDefault(); showCardDetail(card); };
+        }
+        options.set(option.id, entry); row.append(entry);
+      }
+      group.append(row);
+    }
+    const picked = document.createElement('div'); picked.id = 'localPveChosen'; picked.setAttribute('aria-live', 'polite');
+    if (responseOffer) {
+      foot.append(button('不发动', () => sendChoice({kind: 'pass'}), 'modal-btn-cancel'));
+      foot.append(button('查看卡面', () => showCardDetail(requestCard(request.options.find(option => option.id === selected[0]) ?? {}))));
+    }
+    confirm.disabled = min > 0;
+    foot.append(confirm); content.append(group, picked, foot); open(panel);
+    if (mapChoice) {
+      const tileOptions = request.options.filter(option => option.tileId !== undefined || /^\d+$/.test(option.id))
+        .map(option => ({...option, tileId: option.tileId ?? Number(option.id)}));
+      const stations = route ? [{id: view.sides[viewer].position.id, current: true}, ...request.options.filter(option => option.anchorId !== undefined)
+        .map(option => ({id: option.anchorId}))] : [];
+      fx.map(tileOptions.map(option => ({id: option.tileId, color: 0xffd166})), tile => {
+        const option = tileOptions.find(option => option.tileId === tile);
+        if (!option) return false;
+        selectOption(option); return true;
+      }, stations);
+    }
+  }
+
+  function slotNode(item, index, own) {
+    if (!item) {
+      const empty = document.createElement('div'); empty.className = 'permanent-slot empty';
+      empty.textContent = `空位${index + 1}`; return empty;
+    }
+    const card = get(item), cover = item.zone === 'faceDown' && !item.revealed;
+    const processing = item.zone === 'inUse', use = own && card && !processing && actions.some(action => action.instanceId === item.id);
+    const openCard = !card ? null : use ? () => useMenu(item) : () => showCardDetail(card);
+    const node = cardNode(cover ? null : card, 'permanent-slot permanent-card', openCard, true);
+    node.classList.toggle('face-down', cover);
+    node.classList.toggle('face-up', !!item.revealed && item.zone === 'faceDown');
+    node.classList.toggle('chain-c1', processing);
+    node.classList.toggle('chain-c1-over', processing && index >= 3);
+    node.classList.toggle('pve-slot-resolving', !!item.resolving);
+    const mark = document.createElement('div'), name = document.createElement('div'), type = document.createElement('div');
+    mark.className = 'pve-slot-index'; mark.textContent = index >= 3 ? '超出3格' : `第${index + 1}格`;
+    name.className = 'slot-name'; name.textContent = cover ? '盖伏' : card?.name ?? '效果';
+    type.className = 'slot-type'; type.textContent = processing ? (item.order ? `C${item.order} ${item.resolving ? '结算中' : '处理中'}` : '处理中')
+      : cover ? own ? (use ? '可发动' : '可查看') : '对手·盖伏' : item.zone === 'faceDown' ? '正面' : '永续';
+    node.querySelector('img')?.classList.add('slot-img');
+    node.prepend(mark); node.append(name, type);
+    if (card) {
+      node.onmouseenter = () => __cardPeekShow(node, encodeURIComponent(card.name));
+      node.onmouseleave = __cardPeekHide;
+      node.oncontextmenu = event => { event.preventDefault(); __cardPeekHide(); showCardDetail(card); };
+    }
+    return node;
+  }
+  const slotSignatures = new Map();
+  const buffSignatures = new Map();
+  const buffOrder = {stat: 0, debuff: 1, pending: 2, progress: 3, passive: 4};
+  function renderBuffs(panel, buffs) {
+    const signature = JSON.stringify(buffs), bar = $(panel + 'BuffBar');
+    if (buffSignatures.get(panel) === signature) return;
+    buffSignatures.set(panel, signature);
+    const detail = bar.nextElementSibling;
+    detail.hidden = true; detail.textContent = '';
+    bar.classList.toggle('has', !!buffs.length);
+    const ordered = [...buffs].sort((a, b) => buffOrder[a.cat] - buffOrder[b.cat]);
+    bar.replaceChildren(...ordered.map(({label, value, duration, sourceId, cat, detail: text, progress}) => {
+      const chip = document.createElement('button'), title = document.createElement('span');
+      const source = book.get(sourceId)?.name;
+      chip.type = 'button'; chip.className = `buff-chip pve-effect-chip pve-effect-${cat}`;
+      title.className = 'buff-name'; title.textContent = label; chip.append(title);
+      if (value !== undefined) {
+        const number = document.createElement('span'); number.className = 'buff-val'; number.textContent = value; chip.append(number);
+      }
+      if (progress) {
+        const gauge = document.createElement('span'), fill = document.createElement('i');
+        gauge.className = 'buff-prog'; fill.style.width = `${Math.min(100, 100 * progress.value / progress.max)}%`;
+        gauge.append(fill); chip.append(gauge);
+      }
+      chip.title = [label, value, source, duration, text].filter(part => part !== undefined && part !== '').join(' · ');
+      chip.onclick = () => {
+        detail.hidden = !detail.hidden && detail.textContent === chip.title;
+        detail.textContent = detail.hidden ? '' : chip.title;
+      };
+      return chip;
+    }));
+  }
+  function side(panel, data, live) {
+    const leader = book.get(data.leader);
+    const image = $(panel + 'PortraitImg'), url = leader?.avatar_url || leader?.image_url;
+    if (url && image.getAttribute('src') !== url) { image.src = url; image.style.display = ''; }
+    put(panel + 'Name', leader?.name ?? (panel === 'p1' ? '你' : '对手'));
+    put(panel + 'Attr', leader?.attribute ?? ''); put(panel + 'LvBadge', `Lv${data.level}`);
+    $(panel + 'HpBar').style.width = `${Math.min(100, 100 * data.sync / data.syncMax)}%`;
+    for (const [key, value] of Object.entries({Sync: data.sync, Fascination: data.fascination, Cost: data.rhythm.value,
+      GoldTop: data.gold, ShieldTop: data.shield ?? 0, MotivationTop: data.inspiration})) {
+      put(panel + key, value); flashStat(panel + key, value);
+    }
+    put(panel + 'Sync', `${data.sync}/${data.syncMax}`);
+    put(panel + 'Cost', `${data.rhythm.value}/${data.rhythm.cap}`);
+    put(panel + 'MotivationTop', data.levelCost === null ? '满级' : `${data.inspiration}/${data.levelCost}`);
+    $(panel + 'ShieldWrap').style.display = '';
+    renderBuffs(panel, data.buffs);
+    const pile = $(panel + 'DeckTop');
+    if (pile) {
+      const card = get(live.deckTop), img = $(panel + 'DeckTopImg');
+      pile.style.display = card ? '' : 'none';
+      if (card?.image_url && img.getAttribute('src') !== card.image_url) img.src = card.image_url;
+    }
+    const area = $(panel + 'PermanentSlots'), own = panel === 'p1';
+    const signature = JSON.stringify([data.slots, own && actions.map(action => action.instanceId).filter(Boolean)]);
+    if (slotSignatures.get(panel) !== signature) {
+      __cardPeekHide(); slotSignatures.set(panel, signature);
+      const shown = data.slots.filter((item, index) => index < 3 || item.zone === 'inUse');
+      area.replaceChildren(...Array.from({length: Math.max(3, shown.length)}, (_, index) => slotNode(shown[index], index, own)));
+    }
+  }
+  function controls() {
+    const phase = view.clock.phase;
+    const rolling = phase === 'roll' && !!view.clock.task;
+    put('btnNextPhase', {prepare: '进入主要阶段 1', main1: '进入投骰阶段', main2: '进入结束阶段'}[phase] ?? '进入下个阶段');
+    for (const [id, kind] of Object.entries({btnNextPhase: 'advance', btnEndTurn: 'advance', btnRoll: 'roll',
+      btnDrawByCost: 'draw', btnSacrifice: 'sacrifice'})) {
+      const node = $(id);
+      const show = kind === 'advance' ? (id === 'btnEndTurn' ? phase === 'end' : phase !== 'end' && (phase !== 'roll' || rolling)) : !!available(kind);
+      node.style.display = show ? '' : 'none'; node.disabled = !available(kind);
+    }
+    const other = actions.filter(action => !['advance', 'roll', 'draw', 'sacrifice', 'useCard', 'setCard', 'phoneBuy'].includes(action.kind));
+    $('btnPassive').style.display = other.length ? '' : 'none';
+    $('btnPassive').onclick = () => {
+      if (other.length === 1) submit(other[0]);
+      else {
+        put('choiceTitle', '角色技能'); put('choiceCardName', ''); put('choiceCardEffect', '');
+        $('choiceButtons').replaceChildren(...other.map(action => button(describeAction(action), () => { close('choiceModal'); submit(action); })),
+          button('取消', () => close('choiceModal')));
+        open('choiceModal');
+      }
+    };
+  }
+
+  bindId('btnPassive', null);
+  for (const [id, kind] of Object.entries({btnNextPhase: 'advance', btnEndTurn: 'advance', btnRoll: 'roll', btnDrawByCost: 'draw', btnSacrifice: 'sacrifice'})) {
+    bindId(id, () => { const action = available(kind); if (action) submit(action); });
+  }
+  bindId('p1DeckZone', () => zone(viewer, 'deck', '编入卡表（顺序未公开）'));
+  bind(find('#battleScreen .grave-zone'), () => zone(viewer, 'graveyard', '墓地'));
+  bind(find('#publicGraveCount')?.closest('button'), () => zone(viewer, 'publicGraveyard', '公共墓地'));
+  bind(find('#p2GraveN')?.closest('button'), () => zone(otherSeat, 'graveyard', '对手墓地'));
+  bind(find('#p2RemovedN')?.closest('button'), () => zone(otherSeat, 'removed', '对手移出区'));
+  bind(find('#cardListModal .modal-close'), () => { currentList = null; close('cardListModal'); });
+  bind(find('#cardModal .card-modal-close'), () => close('cardModal'));
+  bindId('cardModal', event => { if (event.target === $('cardModal')) close('cardModal'); });
+  bindId('minimapBox', () => $('minimapExpand').classList.toggle('active'));
+  bindId('minimapExpand', () => close('minimapExpand'));
+  bind(find('#minimapExpand .minimap-close'), () => $('minimapExpand').classList.remove('active'));
+  bind(find('.map3d-topbar [onclick*="Minimap"]'), () => $('minimapExpand').classList.toggle('active'));
+  for (const [id, seat] of [['p1', viewer], ['p2', otherSeat]]) {
+    const captain = (index = 0) => {
+      const team = view.sides[seat].team.map(definitionId => book.get(definitionId));
+      showCardDetail(team[index]);
+      for (const [i, member] of team.entries()) {
+        const tab = button(member.name, () => captain(i), 'modal-btn-cancel');
+        tab.disabled = i === index; $('cardDetailMeta').append(tab);
+      }
+    };
+    bindId(id + 'Portrait', () => captain()); bindId(id + 'Name', () => captain());
+  }
+  bindId('chainAskBtn', () => { const request = visibleRequest(); if (request && response(request)) $('timingModal').classList.toggle('active'); });
+  bindId('pendingAsks', () => { const request = visibleRequest(); if (request && response(request)) open('timingModal'); });
+  bindId('btnEmote', () => {
+    const panel = $('emotePanel');
+    if (panel.classList.contains('active')) { close('emotePanel'); return; }
+    $('emoteGrid').replaceChildren(...(globalThis.cardData?.emojis ?? []).map(emote => cardNode(emote, 'emote-item', () => {
+      const bubble = cardNode(emote, 'emote-bubble');
+      $('emoteStage').append(bubble);
+      bubble.animate([{opacity: 0}, {opacity: 1, offset: 0.1}, {opacity: 1, offset: 0.8}, {opacity: 0}], 2200).onfinish = () => bubble.remove();
+      close('emotePanel');
+    })));
+    open('emotePanel');
+  });
+  bindId('sfxBtn', () => announce(__sfx.toggle() ? '音效已开启' : '音效已关闭'));
+  bindId('bgmBtn', () => fx.toggleMusic());
+  bindContext('sfxBtn', () => {
+    const value = __sfx.volume();
+    __sfx.setVolume(value >= 0.95 ? 0 : Math.min(1, value + 0.1));
+    announce('音效音量 ' + Math.round(__sfx.volume() * 100) + '%');
+  });
+  bindContext('bgmBtn', () => announce('音乐音量 ' + fx.musicVolume() + '%'));
+  bind(find('#battleLogPanel [onclick*="copyBattleLog"]'), () => navigator.clipboard.writeText($('battleLog').innerText).then(() => announce('已复制战斗日志')));
+  bind(find('#battleLogPanel [onclick*="clearBattleLog"]'), () => $('battleLog').replaceChildren());
+  bind(find('#battleLogPanel [onclick*="__replayShowLast"]'), () => fx.previousTurn());
+
+  return Object.freeze({
+    render() {
+      view = port.view();
+      const feed = port.events(cursor); cursor = feed.cursor;
+      if (feed.events.length) fx.push(feed.events);
+      actions = idle() && !view.clock.result ? port.actions() : [];
+      const a = view.sides[viewer], b = view.sides[otherSeat], p = fx.panel(viewer);
+      fx.status(view.clock, p);
+      side('p1', p, a); side('p2', fx.panel(otherSeat), b);
+      for (const [id, value] of Object.entries({deckCount: a.deckCount, p2DeckCount: b.deckCount, p2GraveN: b.graveyard.length,
+        p2RemovedN: b.removed.length, handCount: a.handCount, graveCount: a.graveyard.length,
+        p2ZoneCounts: `对手 手牌×${b.handCount} · 区域×${b.faceDownCount + (b.permanent?.length ?? 0)}`,
+        publicGraveCount: a.publicGraveyard.length + b.publicGraveyard.length, p1SyncCenter: `${p.sync}/${p.syncMax}`,
+        p1FascinationCenter: p.fascination, p1CostCenter: p.rhythm.value, p1MaxCostCenter: p.rhythm.cap,
+        p1GoldCenter: p.gold, p1LevelCenter: p.level, p1ShieldCenter: p.shield ?? 0,
+        p1MotivationCenter: p.levelCost === null ? '满级' : `${p.inspiration}/${p.levelCost}`})) put(id, value);
+      $('battleHand').replaceChildren(...a.hand.map(item => {
+        const card = get(item);
+        const playable = actions.some(action => action.instanceId === item.id);
+        const node = cardNode(card, 'hand-card' + (playable ? ' playable' : ''), () => useMenu(item));
+        node.querySelector('img')?.classList.add('hand-card-img');
+        if (card?.cost !== undefined && card.cost !== '') {
+          const cost = document.createElement('span');
+          cost.className = 'hand-card-cost'; cost.textContent = card.cost;
+          cost.title = '卡面费用'; node.prepend(cost);
+        }
+        node.dataset.card = item.id; node.style.opacity = playable ? '1' : '0.55'; return node;
+      }));
+      if (currentList && $('cardListModal').classList.contains('active')) currentList();
+      controls(); requestView(view.clock.result ? null : visibleRequest(), port.context());
+    },
+    idle, visibleRequest,
+    finish() { fx.finish(); },
+    dispose() {
+      fx.dispose();
+      for (const restore of mounts.reverse()) restore();
+      dock.remove(); effects.remove();
+      $('choiceModal').classList.remove('pve-upgrade-prompt');
+      __cardPeekHide();
+      for (const [node, original] of originals.reverse()) node.onclick = original;
+      for (const restore of restoreContext) restore();
+      for (const id of ['cardModal', 'cardListModal', 'cardDetailModal', 'choiceModal', 'targetSelectModal', 'timingModal', 'emotePanel']) close(id);
+      $('emoteStage').replaceChildren();
+      const bar = find('#cardModal .modal-buttons');
+      for (const node of [...bar.children]) if (node.dataset.localAction) node.remove(); else node.hidden = false;
+      $('timingEffectName').parentElement.hidden = false;
+      find('#targetSelectModal .modal-btn-cancel').hidden = false;
+    }
+  });
+}
