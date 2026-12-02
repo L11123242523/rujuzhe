@@ -1,0 +1,22 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>入局者</title>
+<p id="status">正在打开入局者…</p><script>
+(async () => {
+  const base = "/assets/releases/kernel-203-5a0b54f930e65286a156/";
+  if (['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)) {
+    location.replace('https://rujuzhe-b-a-gs.top/game.html' + location.search + location.hash);
+    return;
+
+    const response = await fetch(base + 'release.json');
+    if (!response.ok) throw Error();
+    const manifest = await response.json(), files = Object.keys(manifest.files || {});
+    if (manifest.release !== "kernel-203-5a0b54f930e65286a156" || files.length !== 328) throw Error();
+    for (let start = 0; start < files.length; start += 6) {
+      const group = await Promise.all(files.slice(start, start + 6).map(file => fetch(base + file, {method: 'HEAD'})));
+      if (group.some(file => !file.ok)) throw Error();
+    }
+  }
+  location.replace(base + "game.html" + location.search + location.hash);
+})().catch(() => {
+  document.getElementById('status').textContent = '新版文件尚未下载完整。请在桌面版检查内容更新，然后重新打开。';
+});
+</script></html>
