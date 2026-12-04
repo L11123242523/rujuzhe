@@ -1,0 +1,202 @@
+import {frozen, requireRule} from './player.js';
+import {nextLevelCost} from './triggers.js';
+import {projectBuffs} from './presentation-buffs.js';
+import {activeModifiers} from './modifiers.js';
+
+const panelFields = ['sync', 'syncMax', 'fascination', 'gold', 'shield', 'level', 'inspiration'];
+const slotZones = ['permanent', 'faceDown', 'inUse'];
+const publicZones = [...slotZones.filter(zone => zone !== 'faceDown'), 'graveyard', 'publicGraveyard'];
+const pick = (data, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(data, key)).map(key => [key, data[key]]));
+
+function panelProjection(state, viewer, view, provenance) {
+  const {duel, rhythm} = view;
+  return Object.fromEntries(duel.sides.map(side => {
+    const seat = side.seat, own = seat === viewer;
+    const slots = slotZones.flatMap(zone => view.zones[seat][zone].map(id => {
+      const card = state.card(id);
+      return zone === 'faceDown' && !own && !card.revealed ? {zone} :
+        {...pick(card, ['id', 'definitionId', 'revealed']), zone};
+    }));
+    const buffs = projectBuffs(view, viewer, side, provenance);
+    const closedTiles = activeModifiers(view, seat, 'tileClosed').map(modifier => modifier.value);
+    return [seat, {...pick(side, panelFields), rhythm: rhythm[seat], levelCost: nextLevelCost(side), leader: side.team[0], slots, buffs, closedTiles}];
+  }));
+}
+
+// 白名单字段在事件发生时复制。各座的序号仅由该座收到的记录推进。
+export function createPresentation(seats) {
+  const rows = new Map(seats.map(seat => [seat, []]));
+  const listeners = new Map(seats.map(seat => [seat, new Set()]));
+  const contexts = new WeakMap();
+  const barriers = new WeakMap();
+  const chainRefs = new Map(seats.map(seat => [seat, {ids: new Map(), next: 0}]));
+  const active = [], origins = new Map(), lastPanels = new Map();
+  const modifierSources = new Map(), shownRolls = new Map();
+  const provenance = (viewer, id) => modifierSources.get(id)?.get(viewer);
+  const links = new Set(['chainCommitted', 'effectStarted', 'effectCompleted', 'effectStopped',
+    'effectSkipped', 'effectSourceAbsent', 'rollTargetLost', 'chainLinkPresentedReady']);
+  const panelEvents = new Set(['duelTaskFinished', 'matchEnded', 'phaseChanged', 'turnStarted', 'teamSwapped',
+    'modifierAdded', 'modifierRemoved', 'damageResolved', 'effectCompleted', 'cardSealed', 'cardUnsealed',
+    'duelResourceChanged', 'movementFinished', 'roadblockUsed', 'diceReplacementConsumed', 'escapeAdjusted',
+    'phoneCreditBought', 'ringBoostPaid', 'handCardRevealed', 'tomaCoverRevealed', 'contestRevealed',
+    'yuHandRevealed', 'sacrificeCompleted', 'xhzEndPayment', 'melodyCounted', 'initiativeSpent', 'rioRollOffered']);
+  const pointEvents = new Set(['rollPointsSet', 'rollControlled', 'lilyRollSelected', 'ioriRollSelected']);
+  const signals = new Set(['decisionRequested', 'decisionAnswered', 'decisionInvalidated', 'duelTaskStarted', 'duelTaskFinished', 'matchEnded']);
+  const fields = {
+    turnStarted: ['seat', 'round', 'phase'], phaseChanged: ['seat', 'phase'],
+    movementStep: ['seat', 'position', 'index'], rhythmChanged: ['seat', 'delta', 'value'],
+    duelFinished: ['kind', 'winners', 'reason'],
+    damageResolved: ['target', 'actual', 'blocked', 'hit'],
+    handCardRevealed: ['seat', 'definitionId']
+  };
+  function notify(seat) {
+    for (const listener of listeners.get(seat)) queueMicrotask(listener);
+  }
+  function source(entry, state, viewer) {
+    const candidate = entry?.candidate;
+    if (!candidate) return {};
+    if (entry.trigger) return {seat: candidate.seat, ...pick(entry.trigger, ['definitionId', 'sourceZone'])};
+    const card = state.card?.(candidate.sourceId);
+    const visible = card && (card.seat === viewer || card.revealed || publicZones.includes(card.zone));
+    const definitionId = visible ? card.definitionId : entry.realLink && candidate.sourceId.startsWith('system:')
+      ? state.duel?.()?.sides.find(side => side.seat === candidate.seat)?.team[0] : null;
+    return {seat: candidate.seat, ...(definitionId ? {definitionId} : {})};
+  }
+  function rollData(roll) {
+    const dice = roll.dice.map(({point, faces}) => ({point, faces}));
+    return {dice, total: roll.resultTotal ?? dice.reduce((sum, die) => sum + die.point, 0)};
+  }
+  function prompt(detail, state) {
+    const roll = detail.rollId && state.roll(detail.rollId);
+    if (roll && ['judgment-response', 'dice-values'].includes(detail.purpose)) {
+      const entry = state.entries(roll.identity.windowId).find(row => row.id === roll.identity.entryId);
+      return {timing: 'judgment', ...source(entry, state, detail.seat), seat: roll.identity.seat, ...rollData(roll)};
+    }
+    const entries = state.entries(detail.windowId);
+    if (!detail.purpose) return {timing: 'activation', ...source(entries.at(-1), state, detail.seat)};
+    if (detail.purpose.endsWith('-response')) return {timing: detail.purpose, ...source(entries.find(row => row.state === 'running'), state, detail.seat)};
+    return null;
+  }
+  function emit(type, detail, turn, state) {
+    if (type === 'modifierAdded' && !detail.sourceId && active.length) {
+      const item = active.at(-1), entry = state.entries(item.windowId).find(row => row.id === item.entryId);
+      modifierSources.set(detail.id, new Map(seats.map(seat => [seat, source(entry, state, seat).definitionId])));
+    }
+    if (type === 'cardMoved' && detail.to === 'inUse') origins.set(detail.cardId, detail.from);
+    if (type === 'decisionRequested') {
+      contexts.set(detail, frozen(prompt(detail, state)));
+      barriers.set(detail, rows.get(detail.seat).length);
+    }
+    if (type === 'effectRecord') detail = detail.value;
+    let common;
+    let entry, parent;
+    if (links.has(type)) {
+      entry = state.entries(detail.windowId).find(row => row.id === detail.entryId);
+      parent = active.findLast(item => item.windowId !== detail.windowId);
+      if (type === 'effectStarted' && entry) active.push({...detail, order: entry.order});
+      if (type === 'effectCompleted') {
+        const index = active.findLastIndex(item => item.entryId === detail.entryId && item.windowId === detail.windowId);
+        if (index >= 0) active.splice(index, 1);
+      }
+    } else if (type === 'movementStep') {
+      const move = state.duel()?.movements.find(item => item.id === detail.id);
+      if (move?.mode === 'walk') common = {walk: true};
+    } else if (type === 'duelResourceChanged' && panelFields.includes(detail.field)) {
+      common = pick(detail, ['seat', 'field', 'value', 'delta']);
+      if (detail.field === 'level') common.levelCost = nextLevelCost({level: detail.value});
+    } else if (type === 'rhythmCapChanged') {
+      common = pick(detail, ['seat', 'cap', 'value']);
+    } else if (type === 'modifierAdded' && state.localChain && detail.kind === 'useDiscount') {
+      common = {seat: detail.seat, kind: 'useDiscount', value: detail.value};
+    } else if (type === 'publicObtained' && detail.pool === 'gift') {
+      common = pick(detail, ['seat', 'pool', 'definitionId']);
+    } else if (type === 'publicTimingOpened') {
+      common = pick(detail.timing, ['kind', 'seat', 'counts', 'actual', 'from', 'to']);
+    } else if (type === 'rollStarted' || type === 'rollRedone') {
+      const value = rollData(detail);
+      shownRolls.set(detail.id, JSON.stringify(value));
+      common = {seat: detail.identity.seat, domain: detail.spec.kind, label: detail.spec.key, ...value};
+    } else if (pointEvents.has(type) && detail.changed !== false) {
+      const roll = state.roll(detail.rollId);
+      if (roll) {
+        const value = rollData(roll), signature = JSON.stringify(value);
+        if (signature !== shownRolls.get(roll.id)) {
+          shownRolls.set(roll.id, signature);
+          type = 'rollPointsChanged';
+          common = {seat: roll.identity.seat, domain: roll.spec.kind, label: roll.spec.key, ...value};
+        }
+      }
+    } else if (type === 'judged') {
+      shownRolls.delete(detail.rollId);
+      const dice = detail.dice?.map(({point, faces}) => ({point, faces})) ?? [{point: detail.face, faces: detail.faces}];
+      common = {seat: detail.seat, domain: detail.domain, label: detail.key, dice, total: detail.total ?? detail.face, success: detail.success};
+    } else if (type === 'effectRecord' && detail.kind === 'landing') {
+      common = {kind: detail.kind, seat: detail.seat, tileId: detail.tileId, effect: detail.effect};
+    } else if (type === 'effectRecord' && detail.kind === 'coin') {
+      common = {kind: 'game-coin', seat: detail.seat, guess: detail.guess, face: detail.face};
+    } else if (type === 'effectRecord' && detail.kind === 'game-result') {
+      common = {kind: detail.kind, seat: detail.seat, guess: detail.guess, face: detail.face, count: detail.count};
+    }
+    if (type === 'rollAborted') shownRolls.delete(detail.rollId);
+    const zoneChanged = type === 'cardMoved' && [detail.from, detail.to].some(zone => slotZones.includes(zone) || publicZones.includes(zone));
+    const snapshot = (panelEvents.has(type) || zoneChanged) && state.view?.();
+    if (snapshot?.duel && modifierSources.size) {
+      const live = new Set(snapshot.duel.modifiers.map(m => m.id));
+      for (const id of modifierSources.keys()) if (!live.has(id)) modifierSources.delete(id);
+    }
+    for (const [seat, events] of rows) {
+      let data = common;
+      const {ids} = chainRefs.get(seat);
+      if (type === 'realChainStarted' && ids.has(detail.windowId)) data = {chain: ids.get(detail.windowId)};
+      if (entry) {
+        if (!ids.has(detail.windowId)) ids.set(detail.windowId, ++chainRefs.get(seat).next);
+        const card = state.card(entry.candidate.sourceId), origin = origins.get(card?.id);
+        const seen = source(entry, state, seat);
+        const realLink = entry.realLink ?? !!card;
+        data = {order: entry.order, chain: ids.get(detail.windowId), subchain: detail.windowId !== state.duel?.()?.task?.id, ...seen, realLink,
+          ...(detail.continuing ? {continuing: true} : {}),
+          ...(parent && ids.has(parent.windowId) ? {parent: {chain: ids.get(parent.windowId), order: parent.order}} : {}),
+          ...(detail.outcome ? {outcome: detail.outcome} : {}),
+          ...(seen.definitionId && card ? {sourceZone: card.zone === 'inUse' ? origin ?? 'inUse' : card.zone} : {}),
+          ...(seen.definitionId && card?.zone === 'inUse' ? {slotId: card.id} : {})};
+      }
+      if (Object.hasOwn(fields, type)) data = {...pick(detail, fields[type]), ...data};
+      if (type === 'cardsDrawn') data = {seat: detail.seat, count: detail.cardIds.length,
+        ...(seat === detail.seat ? {cardIds: detail.cardIds} : {})};
+      if (type === 'effectRecord' && detail.kind === 'landing-offer' && detail.seat === seat) {
+        data = {kind: detail.kind, activity: detail.activity, price: detail.price, balance: detail.balance, available: false};
+      }
+      if (data) events.push(frozen({type, turn, ...data, cursor: events.length + 1}));
+      let changed = false;
+      if (snapshot) {
+        const panels = Object.fromEntries(Object.entries(panelProjection(state, seat, snapshot, provenance)).map(([id, panel]) => [id, pick(panel, ['slots', 'buffs', 'leader', 'closedTiles'])]));
+        const signature = JSON.stringify(panels);
+        if (signature !== lastPanels.get(seat)) {
+          lastPanels.set(seat, signature); changed = true;
+          events.push(frozen({type: 'panelChanged', turn, panels, cursor: events.length + 1}));
+        }
+      }
+      if (type === 'duelTaskFinished' && ids.size) {
+        ids.clear(); changed = true;
+        events.push(frozen({type: 'chainBoundary', turn, cursor: events.length + 1}));
+      }
+      if (data || changed || signals.has(type) && (detail.seat === undefined || detail.seat === seat || type.startsWith('duelTask'))) notify(seat);
+    }
+    if (type === 'cardMoved' && detail.from === 'inUse') origins.delete(detail.cardId);
+    if (type === 'duelTaskFinished') active.length = 0;
+  }
+  return Object.freeze({emit, context: request => contexts.get(request) ?? null, barrier: request => barriers.get(request),
+    panels: (state, seat) => frozen(panelProjection(state, seat, state.view(), provenance)),
+    events(seat, cursor = 0) {
+      const events = rows.get(seat);
+      requireRule(events && Number.isSafeInteger(cursor) && cursor >= 0 && cursor <= events.length, '座位事件游标无效');
+      return Object.freeze({cursor: events.length, events: Object.freeze(events.slice(cursor))});
+    },
+    subscribe(seat, listener) {
+      const local = listeners.get(seat);
+      requireRule(local && typeof listener === 'function', '座位事件订阅无效');
+      local.add(listener);
+      return () => local.delete(listener);
+    }
+  });
+}
