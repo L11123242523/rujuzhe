@@ -1,0 +1,509 @@
+import {tiles, anchors} from './rules-kernel/board-data.js';
+import {requestText, rollText} from './pve-text.mjs';
+import {cardBack, paintCard, prepareCard} from './match-assets.mjs';
+
+const $ = id => document.getElementById(id);
+const seatLabel = (seat, viewer) => seat === viewer ? '你' : '对手';
+const anchorMap = Object.fromEntries(anchors.map(anchor => [anchor.id, anchor]));
+const labels = {prepare: '准备阶段', main1: '主要阶段 1', roll: '投骰阶段', main2: '主要阶段 2', end: '结束阶段'};
+const coords = position => position.kind === 'anchor' ? anchorMap[position.id] : tiles[position.id];
+const reduced = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+const sources = {hand: '手牌', faceDown: '盖伏区', graveyard: '墓地', permanent: '场上', character: '角色', inUse: '效果处理区'};
+const resourceLabels = {sync: '同步', shield: '护盾', gold: '金币', inspiration: '激励', level: '等级', fascination: '入迷'};
+
+export function describePrompt(request, context, book, viewer = 'a') {
+  if (!context) return requestText(request, book);
+  if (context.timing === 'public-timing') {
+    const {kind, from, to} = context.summary;
+    const text = {'after-grave': '卡已送入墓地', 'after-exile': '卡已移出游戏',
+      'after-hand': '卡已从牌组加入手牌', 'after-damage': '伤害已结算'};
+    return (kind === 'phase-before' ? `${labels[from]}即将变更为${labels[to]}` : text[kind]) + '。要发动效果吗？';
+  }
+  const actor = context.seat ? seatLabel(context.seat, viewer) : '';
+  const card = actor && book.get(context.definitionId)?.name;
+  const source = card ? `${actor}发动了《${card}》。` : actor ? `${actor}触发了效果。` : '';
+  if (context.timing === 'activation') {
+    const actions = new Set(request.options?.flatMap(option => option.response ? [option.response.kind] : []));
+    const special = [actions.has('damage') && '当前已确定对象的伤害', actions.has('walk') && '当前已确定移动者的位移'].filter(Boolean);
+    return source + (special.length ? '可响应' + special.join('和') + '。' : '') + '要发动效果吗？';
+  }
+  if (context.timing === 'judgment') return `${source}${actor}掷出了 ${context.total} 点。判定结果尚未确定。要发动效果吗？`;
+  const timing = {'damage-response': '这段伤害即将适用。', 'movement-response': '当前移动可响应。',
+    'negative-response': '负面效果已适用。', 'cost-response': '即将处理送墓代价。'};
+  return source + (timing[context.timing] ?? '当前效果可响应。') + '要发动效果吗？';
+}
+
+export function createPlayback(book, initial, wake = () => {}, from = 0, seedPanels = {}, viewer = 'a', history = []) {
+  const other = viewer === 'a' ? 'b' : 'a', slot = {[viewer]:'p1', [other]:'p2'};
+  const localSeat = seat => seatLabel(seat, viewer);
+  let positions = {p1: initial.sides[viewer].position, p2: initial.sides[other].position}, turnSeat = initial.clock.seat;
+  let turn = initial.clock.turn, phase = initial.clock.phase;
+  let highlight = [], route = [], pick, timer, running = false, alive = true;
+  let presented = from, frameId, animation, panels = seedPanels;
+  let musicOn = __sfx.bgmOn(), lowHealth = false;
+  const music = new Audio('assets/audio/bgm_low.mp3?v=1');
+  const minimaps = ['minimapImage', 'minimapExpandMap'].map(id => $(id));
+  const previousArt = minimaps.map(node => node.style.backgroundImage);
+  music.loop = true;
+  music.volume = __sfx.bgmVolume();
+  const queue = [], chain = [], resolving = [], reverseShown = new Set();
+  const key = event => `${event.chain}/${event.order}`;
+  const chainNumber = event => event.realLink ? `C${event.order}` : '';
+  const linkTitle = event => book.get(event.definitionId)?.name ?? (event.realLink ? '效果' : event.action ?? '处理步骤');
+  function stepAction(event) {
+    const current = resolving.at(-1);
+    if (!current || current.realLink) return false;
+    const action = event.type === 'phaseChanged' ? `进入${labels[event.phase]}` :
+      {rollStarted: '投掷', judged: '最终骰点', movementStep: '移动', cardsDrawn: '抽牌',
+        rhythmChanged: event.delta > 0 ? '回复音韵' : '扣除音韵'}[event.type];
+    if (!action || action === current.action) return false;
+    current.action = action;
+    return true;
+  }
+  const central = document.createElement('div');
+  let art = document.createElement('img'), artVersion = 0;
+  const badge = document.createElement('strong'), cardTitle = document.createElement('span'), caption = document.createElement('span');
+  const remaining = document.createElement('small');
+  const currentLink = document.createElement('div');
+  currentLink.className = 'pve-current-link'; currentLink.hidden = true;
+  currentLink.setAttribute('role', 'status');
+  central.className = 'pve-central-chain'; central.hidden = true;
+  central.append(art, badge, cardTitle, caption, remaining);
+  $('battleScreen').append(central, currentLink);
+  function spotlight(event, stage, title) {
+    if (!event?.realLink) return;
+    const version = ++artVersion, empty = document.createElement('img');
+    empty.hidden = true; art.replaceWith(empty); art = empty;
+    const card = book.get(event.definitionId);
+    badge.textContent = `C${event.order} · ${stage === 'commit' ? '入链' : '结算'}`;
+    cardTitle.textContent = title; caption.textContent = '';
+    remaining.textContent = stage === 'resolve' ? chain.filter(row => row.realLink && row.chain === event.chain && row.order < event.order)
+      .map(row => 'C' + row.order).reverse().join(' · ') : '';
+    central.dataset.link = key(event); central.dataset.stage = stage; central.hidden = false;
+    return prepareCard(new Image(), card).then(image => {
+      if (alive && version === artVersion) { art.replaceWith(image); art = image; }
+    }, () => {});
+  }
+  function beginReverse(event) {
+    if (reverseShown.has(event.chain)) return false;
+    reverseShown.add(event.chain);
+    updateChain();
+    central.dataset.link = event.chain + '/0'; central.dataset.stage = 'reverse';
+    badge.textContent = '连锁结算'; central.hidden = false;
+    audio('chain');
+    beat(event, central, [{opacity: .4}, {opacity: 1, offset: .25}, {opacity: 1}], 680, () => hideSpotlight());
+    return true;
+  }
+  function hideSpotlight(event) {
+    if (!event || central.dataset.link === key(event)) { artVersion++; central.hidden = true; }
+  }
+  let timeline = [];
+  let pastTurn = [], turnLog = [];
+  function syncMusic() {
+    if (musicOn && lowHealth && music.paused && !reduced()) music.play().catch(error => {
+      if (error.name !== 'NotAllowedError' && error.name !== 'AbortError') console.error('本地背景音乐加载失败', error);
+    });
+    else if (!musicOn || !lowHealth) music.pause();
+    putMusicLabel();
+  }
+  function putMusicLabel() { $('bgmBtn').textContent = musicOn ? '🎵 音乐：开' : '🎵 音乐：关'; }
+  function audio(name) { if (!reduced()) __sfx.play(name); }
+  function sync(after, stepSeconds) {
+    const closed = Object.values(panels).flatMap(panel => panel.closedTiles ?? []);
+    Map3D.syncLocal({currentPlayer: slot[turnSeat], turn, positions, anchors: anchorMap, instant: reduced(), highlight, route, pick, stepSeconds, closed}, after);
+    const mapArt = `url("${Map3D.artUrl}")`;
+    for (const node of minimaps) if (node.style.backgroundImage !== mapArt) node.style.backgroundImage = mapArt;
+    for (const [side, position] of Object.entries(positions)) {
+      const point = coords(position);
+      const tag = side === 'p1' ? 'P1' : 'P2';
+      for (const key of ['minimap', 'expand']) {
+        const mark = $(key + tag + 'Marker');
+        if (mark) {
+          mark.style.left = `${point.x}%`; mark.style.top = `${point.y}%`;
+          mark.title = position.kind === 'anchor' ? `站点 ${position.id}` : point.name;
+        }
+      }
+      $(side + 'PosNum').textContent = position.id;
+      $(side + 'PosName').textContent = position.kind === 'anchor' ? '交通站点' : point.name;
+      $('expand' + tag + 'Pos').textContent = position.id;
+    }
+  }
+  function log(message) {
+    turnLog.push(message);
+    const line = document.createElement('div');
+    line.className = 'log-entry';
+    line.textContent = message;
+    const node = $('battleLog');
+    node.append(line);
+    node.scrollTop = node.scrollHeight;
+  }
+  function clearDice() {
+    $('diceAnimationArea').style.display = 'none';
+    $('diceRolling').style.display = 'none';
+    $('diceResult').textContent = '';
+    $('diceMessage').textContent = '';
+  }
+  function dice(event, name) {
+    const final = event.type === 'judged', change = event.type === 'rollPointsChanged';
+    const label = {rollStarted: '投掷', rollRedone: '重掷', rollPointsChanged: '改点', judged: '最终骰点'}[event.type];
+    const result = event.success === true ? ' · 成功' : event.success === false ? ' · 失败' : '';
+    const message = `${label} ${event.total} 点${result}`;
+    const area = $('diceAnimationArea'); area.style.display = '';
+    const spinning = !final && !change && !reduced(), roller = $('diceRolling');
+    roller.textContent = '🎲'.repeat(event.dice.length);
+    roller.style.display = spinning ? '' : 'none';
+    $('diceResult').textContent = event.dice.map(die => die.point).join(' + ');
+    $('diceMessage').textContent = `${rollText(event.label, book)} · ${message}`;
+    log(`${name} · ${$('diceMessage').textContent}`);
+    if (final || change || event.type === 'rollRedone') note(message);
+    if (final) audio('judge');
+    beat(event, spinning ? roller : area, spinning ? [
+      {transform: 'perspective(160px) translateY(-18px) rotate3d(1, 1, .4, 0deg)', easing: 'ease-out'},
+      {transform: 'perspective(160px) rotate3d(1, 1, .4, 720deg)'}
+    ] : [{opacity: .7}, {opacity: 1, offset: .18}, {opacity: 1}], spinning ? 540 : 320, clearDice);
+  }
+  function waitFrame(done) {
+    frameId = requestAnimationFrame(() => { frameId = requestAnimationFrame(done); });
+  }
+  function hold(event) {
+    running = true;
+    let pending = true;
+    return () => {
+      if (!alive || !pending) return;
+      pending = false;
+      presented = event.cursor;
+      running = false;
+      run();
+      wake();
+    };
+  }
+  function beat(event, node, frames, duration, after = () => {}, ready) {
+    const done = hold(event);
+    const end = () => { if (alive) { after(); done(); } };
+    if (reduced()) waitFrame(end);
+    else {
+      const start = () => {
+        if (!alive) return;
+        animation = node.animate(frames, duration);
+        animation.onfinish = end;
+      };
+      if (ready) void ready.then(start); else start();
+    }
+    wake();
+  }
+  function draw(event) {
+    const gift = event.type === 'publicObtained', count = gift ? 1 : event.count;
+    const summary = gift ? `抽取馈赠 · ${book.get(event.definitionId)?.name ?? '馈赠卡'}` : `抽了 ${count} 张牌`;
+    log(`${localSeat(event.seat)} · ${summary}`);
+    note(`${localSeat(event.seat)} · ${summary}`);
+    if (reduced()) return false;
+    const done = hold(event);
+    const cards = Array.from({length: count}, (_, index) => {
+      const id = gift ? event.definitionId : event.seat === viewer && event.cardIds?.[index]?.match(/c\d{6}$/)?.[0];
+      const card = id && book.get(id), img = document.createElement('img');
+      img.style.cssText = 'max-width:18vw;width:100px;margin:4px;border:2px solid #feca57;border-radius:8px';
+      if (gift) { img.style.width = '184px'; img.style.maxWidth = '52vw'; }
+      return prepareCard(img, card).catch(() => null);
+    });
+    audio('draw');
+    const flight = gift ? undefined : new Promise(resolve => __drawFlyFromDeck(slot[event.seat], count, resolve));
+    Promise.all([Promise.all(cards), flight]).then(([images]) => {
+      if (!alive) return;
+      const ready = images.filter(Boolean);
+      if (!ready.length) { done(); return; }
+      const show = __animOverlay();
+      show.style.zIndex = 90;
+      show.style.flexWrap = 'wrap'; show.style.alignContent = 'center';
+      show.replaceChildren(...ready.map(img => {
+        if (img.getAttribute('src') !== cardBack || img.alt === '牌背') return img;
+        const fallback = document.createElement('figure'), name = document.createElement('figcaption');
+        fallback.className = 'pve-draw-missing'; name.textContent = img.alt;
+        fallback.append(img, name); return fallback;
+      }));
+      const end = () => { show.style.display = 'none'; done(); };
+      if (gift) {
+        animation = ready[0].animate([{transform: 'perspective(500px) translateY(90px) rotateY(-85deg) scale(.65)', opacity: 0},
+          {transform: 'none', opacity: 1, offset: .55}, {transform: 'none', opacity: 1}], 850);
+        animation.onfinish = end;
+      } else waitFrame(() => { timer = setTimeout(end, 360); });
+    });
+    return true;
+  }
+  function updateChain() {
+    const row = $('chainLinks'), stack = $('chainStackAnim'), current = resolving.at(-1);
+    const playing = resolving.findLast(link => link.realLink), last = playing ?? chain.findLast(link => link.realLink);
+    currentLink.hidden = !last;
+    if (last) {
+      const state = last.outcome ?? (playing ? '结算中' : reverseShown.has(last.chain) ? '等待结算' : '已入链');
+      const text = `${chainNumber(last)} · ${linkTitle(last)} · ${state}`;
+      if (currentLink.textContent !== text) currentLink.textContent = text;
+    }
+    const same = current && chain.filter(link => link.chain === current.chain);
+    const shown = same?.length ? same : chain;
+    row.replaceChildren(...shown.map(event => {
+      const link = document.createElement('span');
+      link.className = 'chain-link' + (event === current ? ' chain-resolving' : '');
+      link.textContent = [chainNumber(event), linkTitle(event)].filter(Boolean).join(' ');
+      return link;
+    }));
+    $('chainBar').classList.toggle('show', !!chain.length);
+    stack.classList.toggle('show', !!chain.length);
+    stack.classList.toggle('csa-stack-resolving', !!current);
+    stack.dataset.stage = current ? 'resolve' : 'commit';
+    stack.dataset.current = current ? key(current) : '';
+    stack.replaceChildren(...chain.map(link => {
+      const node = document.createElement('div'), no = document.createElement('span'), label = document.createElement('span');
+      const card = book.get(link.definitionId);
+      node.className = `csa-node owner-${slot[link.seat]}`;
+      node.dataset.link = key(link);
+      node.classList.toggle('csa-resolving', link === current);
+      node.classList.toggle('csa-lost', !!link.outcome);
+      no.className = 'csa-no'; no.textContent = chainNumber(link);
+      label.className = 'csa-txt'; label.textContent = [localSeat(link.seat), linkTitle(link), sources[link.sourceZone]].filter(Boolean).join(' · ');
+      if (link.realLink) node.append(no);
+      if (card) {
+        const img = paintCard(document.createElement('img'), card); img.className = 'csa-img';
+        node.append(img);
+      }
+      node.append(label);
+      return node;
+    }));
+    return stack;
+  }
+  function note(message, complete = false) {
+    const current = resolving.at(-1);
+    if (!current) return;
+    if (central.dataset.link === key(current) && !central.hidden) {
+      if (!complete) current.changes = [...(current.changes ?? []), message].slice(-3);
+      caption.textContent = complete && current.changes?.length ? current.changes.join(' · ') : message;
+    }
+    timeline.push([chainNumber(current), message].filter(Boolean).join(' '));
+    const body = $('resolveTimelineBody');
+    body.replaceChildren(...timeline.map(text => {
+      const row = document.createElement('div'); row.className = complete ? 'rt-line pve-link-result' : 'rt-line';
+      row.textContent = text; return row;
+    }));
+    $('resolveTimeline').classList.add('show');
+    body.scrollTop = body.scrollHeight;
+  }
+  function patchPanel(seat, change) {
+    if (panels[seat]) panels = {...panels, [seat]: {...panels[seat], ...change}};
+  }
+  function chainStep(event) {
+    const type = event.type;
+    let link = chain.find(item => key(item) === key(event));
+    const title = linkTitle(link ?? event);
+    if (type === 'chainCommitted') {
+      link = {...event}; chain.push(link);
+      const stack = updateChain();
+      let ready;
+      if (link.realLink) {
+        ready = spotlight(link, 'commit', title);
+        audio('chain'); log(`${localSeat(event.seat)}发动《${title}》`);
+      }
+      beat(event, link.realLink ? central : stack.children[chain.length - 1], [{opacity: .4}, {opacity: 1, offset: .24}, {opacity: 1}],
+        link.realLink ? 440 : 180, () => { if (link.realLink) hideSpotlight(link); }, ready);
+    } else if (type === 'effectStarted' && link) {
+      resolving.push(link); updateChain();
+      const ready = spotlight(link, 'resolve', title);
+      note(`${title} · 开始处理`); link.changes = [];
+      beat(event, link.realLink ? central : $('resolveTimelineBody'), [{opacity: .45}, {opacity: 1}], link.realLink ? 320 : 180, undefined, ready);
+    } else if (type === 'effectCompleted' && event.continuing) {
+      return false;
+    } else if (['effectCompleted', 'chainLinkPresentedReady'].includes(type) && link) {
+      note(link.outcome ?? `${title} · 处理完成`, true);
+      beat(event, link.realLink ? central : $('resolveTimelineBody'), [{opacity: .8}, {opacity: 1}], 680, () => {
+        if (link.realLink) hideSpotlight(link);
+        chain.splice(chain.indexOf(link), 1);
+        const index = resolving.lastIndexOf(link);
+        if (index >= 0) resolving.splice(index, 1);
+        const parent = resolving.findLast(row => row.realLink);
+        if (parent) spotlight(parent, 'resolve', book.get(parent.definitionId)?.name ?? '效果');
+        updateChain();
+      });
+    } else if (link) {
+      const outcome = {'activation-negated': '发动无效', 'effect-negated': '效果无效', 'sealed': '效果被封印',
+        invalid: '效果失效', cancel: '效果已停止'};
+      link.outcome = outcome[event.outcome] ?? '目标或来源失效';
+      updateChain();
+    }
+    return running;
+  }
+  function run() {
+    if (!alive || running) return;
+    while (queue.length) {
+      const event = queue.shift(), name = event.seat && localSeat(event.seat);
+      if (stepAction(event)) updateChain();
+      if (event.type === 'movementStep') {
+        positions = {...positions, [slot[event.seat]]: event.position};
+        note(`${name}移动到 ${coords(event.position).name ?? '交通站点'}`);
+        sync(hold(event), event.walk ? .18 : undefined);
+        return;
+      } else if (event.type === 'duelFinished') {
+        beat(event, $('duelHeader'), [{opacity: .85}, {opacity: 1}], 680);
+        return;
+      } else if (event.type === 'turnStarted') {
+        turn = event.turn; phase = event.phase; turnSeat = event.seat; sync();
+        pastTurn = turnLog; turnLog = [];
+        const banner = document.createElement('div');
+        banner.className = 'tb-inner' + (event.seat === other ? ' tb-enemy' : '');
+        banner.textContent = `回合 ${event.turn} · ${name}的回合`;
+        $('turnBanner').replaceChildren(banner);
+        if (reduced()) banner.remove();
+        else banner.animate([{opacity: 1, offset: 0.75}, {opacity: 0}], 1950).onfinish = () => banner.remove();
+        clearDice();
+        audio('turn');
+        log(`第 ${event.turn} 回合 · ${name}`);
+      } else if (event.type === 'phaseChanged') {
+        phase = event.phase;
+        note(`进入${labels[phase]}`);
+      } else if (event.type === 'panelChanged') {
+        for (const [seat, data] of Object.entries(event.panels)) {
+          const prior = panels[seat]?.buffs ?? [];
+          for (const buff of data.buffs ?? []) if (!prior.some(row =>
+            row.label === buff.label && row.value === buff.value && row.sourceId === buff.sourceId)) {
+            note([localSeat(seat), buff.label, buff.value].filter(Boolean).join(' · '));
+          }
+          patchPanel(seat, data);
+        }
+        sync();
+      } else if (event.type === 'duelResourceChanged') {
+        patchPanel(event.seat, {[event.field]: event.value, ...(event.levelCost === undefined ? {} : {levelCost: event.levelCost})});
+        if (event.delta) note(`${name} · ${resourceLabels[event.field]} ${event.delta > 0 ? '+' : ''}${event.delta}`);
+      } else if (event.type === 'modifierAdded' && event.kind === 'useDiscount') {
+        note(`${name} · 下次费用 -${event.value}`);
+      } else if (event.type === 'rhythmChanged' || event.type === 'rhythmCapChanged') {
+        const rhythm = panels[event.seat]?.rhythm;
+        patchPanel(event.seat, {rhythm: {value: event.value, cap: event.cap ?? rhythm?.cap}});
+        if (event.delta) note(`${name} · 音韵 ${event.delta > 0 ? '+' : ''}${event.delta}`);
+        if (event.cap !== undefined) note(`${name} · 音韵上限 ${event.cap}`);
+      } else if (['rollStarted', 'rollRedone', 'rollPointsChanged', 'judged'].includes(event.type)) {
+        dice(event, name);
+        return;
+      } else if (event.type === 'cardsDrawn' || event.type === 'publicObtained') { if (draw(event)) return; }
+      else if (event.type === 'effectRecord' && event.kind === 'landing') {
+        if ($('pveLandingNotice')) $('pveLandingNotice').hidden = true;
+        log(`${name}到达 ${tiles[event.tileId].name}`);
+      } else if (event.type === 'effectRecord' && event.kind === 'landing-offer') {
+        const notice = landingNotice();
+        const disabled = document.createElement('button');
+        disabled.className = 'modal-btn'; disabled.disabled = true; disabled.textContent = '参加';
+        notice.replaceChildren(`${{bus: '公交', subway: '地铁'}[event.activity] ?? event.activity} · 价格 ${event.price} · 余额 ${event.balance} `, disabled);
+      } else if (event.type === 'effectRecord' && ['game-coin', 'game-result'].includes(event.kind)) {
+        const notice = landingNotice(), sides = {heads: '正面', tails: '反面'};
+        notice.classList.toggle('pve-coin-flip', event.kind === 'game-coin');
+        notice.textContent = `GAME · ${name}猜${sides[event.guess]} · 结果${sides[event.face]}`
+          + (event.kind === 'game-result' ? ` · 实际抽 ${event.count} 张` : '');
+        if (event.kind === 'game-result') log(notice.textContent);
+        else if (!reduced()) {
+          timer = setTimeout(hold(event), 510);
+          return;
+        }
+      }
+      else if (event.type === 'damageResolved') {
+        log(`伤害结算 · ${localSeat(event.target)}实扣 ${event.actual}`);
+        note(`${localSeat(event.target)} · ${event.hit ? '抵盾 ' + event.blocked + '／实扣 ' + event.actual : '伤害被抵消或免疫'}`);
+        if (event.actual > 0 && !reduced()) { uiHit(slot[event.target]); audio('damage'); }
+      }
+      else if (event.type === 'chainBoundary') {
+        hideSpotlight();
+        reverseShown.clear();
+        resolving.length = 0; chain.length = 0; timeline = []; updateChain();
+        $('resolveTimeline').classList.remove('show');
+      } else if (event.type === 'realChainStarted') {
+        if (beginReverse(event)) return;
+      } else if (event.chain !== undefined) {
+        if (chainStep(event)) return;
+      }
+      presented = event.cursor;
+    }
+  }
+  $('battleLog').replaceChildren();
+  function landingNotice() {
+    let notice = $('pveLandingNotice');
+    if (!notice) {
+      notice = document.createElement('div'); notice.id = 'pveLandingNotice'; notice.setAttribute('role', 'status');
+      $('diceAnimationArea').after(notice);
+    }
+    notice.hidden = false;
+    return notice;
+  }
+  function finish() {
+    alive = false; clearTimeout(timer); cancelAnimationFrame(frameId); animation?.cancel();
+    clearDice();
+    hideSpotlight();
+    music.pause(); $('drawAnimOverlay')?.remove();
+    $('turnBanner').replaceChildren();
+    resolving.length = 0; chain.length = 0; updateChain(); $('resolveTimeline').classList.remove('show');
+  }
+  // 恢复已公开的连锁骨架，已播放的事件只用于还原画面。
+  for (const event of history) {
+    stepAction(event);
+    if (event.type === 'chainBoundary') {
+      chain.length = 0; resolving.length = 0; reverseShown.clear();
+    } else if (event.type === 'realChainStarted') reverseShown.add(event.chain);
+    else if (event.type === 'chainCommitted') chain.push({...event, changes:[]});
+    else if (event.chain !== undefined) {
+      const link = chain.find(row => key(row) === key(event));
+      if (!link) continue;
+      if (event.type === 'effectStarted') resolving.push(link);
+      if (event.type === 'chainLinkPresentedReady' || event.type === 'effectCompleted' && !event.continuing) {
+        chain.splice(chain.indexOf(link),1);
+        const index = resolving.lastIndexOf(link);
+        if (index >= 0) resolving.splice(index,1);
+      }
+    }
+  }
+  if (history.length) {
+    updateChain();
+    const current = resolving.findLast(link => link.realLink);
+    if (current) spotlight(current,'resolve',book.get(current.definitionId)?.name ?? '效果');
+  }
+  sync();
+  if (!Map3D.isReady()) Map3D.init(); else Map3D.resize();
+  return Object.freeze({
+    push(events) { queue.push(...events); run(); },
+    idle: () => alive && !running && !queue.length,
+    painted: cursor => alive && cursor !== null && presented >= cursor,
+    makeRoom: visible => central.classList.toggle('pve-central-room', visible),
+    panel(seat) {
+      const panel = panels[seat];
+      const links = chain.filter(link => link.slotId && link.seat === seat);
+      const extras = links.filter(link => !panel.slots.some(item => item.id === link.slotId));
+      const slots = panel.slots.map(item => {
+        const link = links.find(itemLink => item.id === itemLink.slotId);
+        return item.zone === 'inUse' && link ? {...item, order: link.order, resolving: resolving.includes(link)} : item;
+      });
+      return {...panel, slots: [...slots, ...extras.map(link => ({id: link.slotId, definitionId: link.definitionId,
+        zone: 'inUse', order: link.order, resolving: resolving.includes(link)}))]};
+    },
+    map(tiles, onTile, anchors = []) { highlight = tiles; pick = onTile; route = anchors; sync(); },
+    toggleMusic() { musicOn = !musicOn; syncMusic(); },
+    musicVolume() {
+      music.volume = music.volume >= 0.95 ? 0 : Math.min(1, music.volume + 0.1);
+      return Math.round(music.volume * 100);
+    },
+    previousTurn() {
+      $('localPveReplay')?.remove();
+      if (!pastTurn.length) { presentToast('还没有可回看的回合'); return; }
+      const block = document.createElement('div'); block.id = 'localPveReplay';
+      block.className = 'log-entry'; block.style.whiteSpace = 'pre-line';
+      block.textContent = '回看上一回合\n' + pastTurn.join('\n');
+      $('battleLog').append(block); block.scrollIntoView({block: 'nearest'});
+    },
+    status(clock, actor) {
+      $('turnInfo').textContent = `回合 ${turn} · ${localSeat(turnSeat)}`;
+      $('phaseInfo').textContent = clock.status === 'opening' ? '开局选牌' : (labels[phase] ?? '');
+      const nextLow = !clock.result && actor.sync * 2 <= actor.syncMax;
+      if (lowHealth !== nextLow) { lowHealth = nextLow; syncMusic(); }
+    },
+    finish,
+    dispose() {
+      finish();
+      central.remove(); currentLink.remove();
+      minimaps.forEach((node, index) => { node.style.backgroundImage = previousArt[index]; });
+      $('pveLandingNotice')?.remove();
+      Map3D.clearPreview(); Map3D.syncLocal(null);
+    }
+  });
+}
