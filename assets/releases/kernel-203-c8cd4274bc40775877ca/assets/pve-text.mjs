@@ -1,0 +1,130 @@
+const seats = {a: '自己', b: '对手'};
+const fortune = {c000159: '御神签·大吉', c000161: '御神签·吉'};
+const gift = {c000139: 'Noise(≥11)', c000140: 'Noise(≤10)', c000141: '和声'};
+const prompts = {
+  '冬马:声明属性': '现实间冬马 · 声明一种属性', '冬马:暗置卡': '选择一张未公开的手牌或盖卡',
+  '冬马:同色持有者选择': '属性相同 · 放回牌组底或受到 4 点无序伤害',
+  '冬马:非使用离区SP': '现实间冬马 SP · 是否对离区卡的持有者造成 2 点无序伤害？',
+  '冬马:强制使用': '属性不同 · 使用这张卡',
+  'xhz-borrow': 'XHZD · 开局借用攻击卡', 'kaede-opening': '入间枫 · 选择两项开局效果',
+  'xhz-end-payment': 'XHZD · 支付音韵回复同步', 'xhz-movement-die': 'XHZD · 选择移动骰',
+  'end-discard': '回合结束 · 选择超出上限的手牌',
+  'ruri-passive': '小沙香琉璃 · 判定伤害后回复音韵', 'ruri-special': '小沙香琉璃 SP · 满点判定伤害后抽牌并回复音韵',
+  'punch-drop': '人格修正拳！ · 随机弃牌并扣除音韵', 'sword-follow': '妖刀五月雨 · 选择是否发动追加效果',
+  '绿杖:分支': '绿宝之杖·择 · 选择发动效果', '礼盒:盲选手牌': '惊吓礼盒 · 盲选要破坏的手牌',
+  '予:公开手牌': '入间予 · 是否将当前所有手牌公开至本回合结束？',
+  '予:并列属性': '入间予 · 选择一种数量并列最多的属性', '予:手牌有效属性': '入间予 · 选择这张手牌计入的属性',
+  '极夜冠:玩家': '极夜君王之冕 · 选择承受四面骰判定伤害的玩家',
+  'crown-follow': '极夜君王之冕 · 是否发动追加效果？',
+  '极夜冠:分支': '极夜君王之冕 · 选择追加效果', '极夜冠:牌顶': '极夜君王之冕 · 选择要放回牌顶的牌'
+};
+const words = {skip: '放弃', stay: '留站', yes: '确认', no: '放弃', heads: '正面', tails: '反面',
+  top: '牌组顶', bottom: '牌组底', forward: '前进', backward: '后退', search: '检索', points: '修改点数',
+  draw: '抽牌', damage: '造成伤害', heal: '回复同步', keep: '保留', recover: '回收', lose: '失去同步',
+  hand: '手牌', deck: '牌组', graveyard: '墓地', removed: '移出区', area: '效果处理区',
+  core: '获得 1 个引导核心', gift: '获得 1 张馈赠', move: '移动', rhythm: '回复音韵',
+  high: '大于 10', low: '小于等于 10', overload: '获得过载', free: '免费发动', both: '两项都选'};
+const branches = {
+  '易物:支付': {coins: '支付 500 金币并抽 1 张'}, '配电室:开关': {reopen: '恢复已关闭的格子'},
+  '闲庭信步:分支': {jump: '跳跃'}, '妖刀:追加分支': {break: '破坏场上 1 张牌'},
+  '极夜冠:分支': {repeat: '移出随机一张己方手牌，再造成等值判定伤害',
+    top: '将移出牌正面放回持有者牌顶，下次判定伤害＋1'},
+  '残页:SP分支': {send: '将手牌中的携带卡送墓并回复 3 音韵'},
+  '同时触发:排序': {...prompts, 'sakura-recover': '宫樱子 SP · 回复 1 同步', 'kaede-follow': '枫(水着) · 追加伤害',
+    'summer-damage': '琉璃(水着) SP · 回复 1 音韵', 'sena-sp': '星奈(水着) SP · 命中后追加移动',
+    'crown-follow': '极夜君王之冕 · 追加效果'},
+  '镇定药片:分支': {recover: '回复 2 点同步', lose: '失去 2 点同步，本次不耗音韵'},
+  '绿杖:分支': {draw: '选择玩家抽 1 张，自己后退 2 格', area: '从己方效果区送墓 1 张，自己前进 3 格',
+    exchange: '从墓地回收 1 张，再将 1 张手牌送墓。同色或同费可回复 1 音韵'},
+  '手套:分支': {search: '私下检索牌组', points: '修改当前骰组', shuffle: '将对手墓地一张牌洗回'}
+};
+
+// 独立的发动确认只有选择键，没有连锁候选。按准确来源取图，避免借用上一环的卡。
+const activationSources = {
+  '葵:墓地单次回收': 'c000006', '里尔亚斯:追加混沌伤害': 'c000007',
+  '水着枫:满八格回收': 'c000025', '水着枫:追加前进': 'c000025',
+  '最佳化SP:伤害对象': 'c000035', '铁肘:移动后攻击对象': 'c000036', '案件还原:追加伤害对象': 'c000042',
+  '飞踢:同格对象': 'c000047', '风纪手段:破坏': 'c000072', '面具:免费攻击': 'c000083',
+  '供给者:升级选项': 'c000091', '绿杖:分支': 'c000109', '手套:分支': 'c000115',
+  '碎弧:分支': 'c000117', '镇定药片:分支': 'c000119',
+  '冬马:非使用离区SP': 'c000001', '敏锐洞察:取馈赠': 'c000002', '敏锐洞察:抽牌并展示': 'c000002',
+  '光太郎:首次献祭': 'c000003', '松山惠 SP · 选择一张手牌公开': 'c000004',
+  '葵:福音雅颂': 'c000006', '里尔亚斯:送墓后抽牌': 'c000007',
+  'ruri-passive': 'c000010', 'ruri-special': 'c000010', '与子同行:阶梯': 'c000010',
+  '琉璃水着:热忱携带': 'c000011', '露璐缇雅:同费攻击与音韵': 'c000012',
+  '伊织:实抽二补抽': 'c000016', '伊织:神社馈赠': 'c000016',
+  '往昔羽奈:调整墓地': 'c000018', '往昔羽奈:理智伤害': 'c000018', '万圣琉璃:非使用离区抽牌': 'c000019',
+  '予:公开手牌': 'c000021', '予:额外投掷两次': 'c000021',
+  '予:道具视为理智移动': 'c000022', '予:此段转理智': 'c000022', '予:理智用卡回复': 'c000022', '予:移动道具硬币': 'c000022',
+  '羽奈:侵略追加段': 'c000023', '羽奈:移动道具后': 'c000023', '雨清:卡效入手': 'c000024',
+  '星奈:移动道具回收': 'c000026', '星奈:命中追加步': 'c000026', '戏水:位移伤害': 'c000026',
+  '水着里绪:首投回复': 'c000027', '水着里绪:随机剔除两张': 'c000027',
+  '里绪万圣:献祭伤害': 'c000028', '里绪万圣:首次献祭送牌顶': 'c000028',
+  '休息时间:获得核心': 'c000034', 'punch-drop': 'c000038', '人格修正拳:墓地SP': 'c000038', '人格修正拳:前进3': 'c000038',
+  '海滩踢击:前进3': 'c000039', '海滩踢击:回复音韵': 'c000039', '谢幕:碰触判伤': 'c000040',
+  '水枪:额外支付': 'c000046', '狩猎:抽馈赠': 'c000049', '南瓜:先后退3格': 'c000052',
+  '鼓舞:本段位移加倍': 'c000055', '共鸣:付费回收': 'c000057', '认真:付费回收': 'c000061',
+  '狡黠之跃:本段后返回': 'c000062', '这不是逃跑:回手': 'c000067', '西瓜:墓地回手代价': 'c000074',
+  '钢笔:送墓抽牌': 'c000079', '钢笔:入墓SP': 'c000079', '手机:等价交换': 'c000084',
+  '红泪戒:支付2同步增伤': 'c000085', 'sword-follow': 'c000086', '妖刀:破坏后追加伤害': 'c000086',
+  '乐曲:每三张选发': 'c000088', '巧匠:献祭后抽牌': 'c000090', 'crown-follow': 'c000092', '雷閃:送墓SP对象': 'c000094',
+  '颠倒骰子:取消后退': 'c000098', '四叶草发卡:入手SP': 'c000100', '四叶草发卡:入手伤害': 'c000100',
+  '四叶草发卡:追加移动': 'c000100', '地狱盒:墓地SP': 'c000102', '礼盒:追加伤害': 'c000107',
+  '绿杖:回复音韵': 'c000109', '电子设备:付费回收': 'c000110', '圣音:墓地SP': 'c000114',
+  '镇定药片:增伤SP': 'c000119', '能量饮料:移动SP': 'c000121', '拦路者:阻路SP': 'c000127',
+  '艺术:使用属性': 'c000131', '残页:墓地SP': 'c000132', '命运之回声:回收': 'c000151',
+  '王车易位:发动': 'c000155', '小小的正义伙伴:移出游戏抽2张': 'c000166', '研习：从墓地加入手卡': 'c000167'
+};
+export function activationCard(request, book) {
+  if (request?.purpose !== 'effect-choice') return;
+  const key = request.key;
+  const id = /^拿手好戏:追加(无序|热忱|理智|混沌)$/.test(key) ? 'c000065'
+    : /^即兴演出:结果\d+$/.test(key) ? 'c000150'
+    : /^里绪:第\d+档$/.test(key) ? 'c000008' : activationSources[key];
+  if (id) return book.get(id);
+}
+
+export function choiceText(request, option, index = 0) {
+  const id = option.id, key = request?.key ?? '';
+  if (key === '冬马:暗置卡' && !option.definitionId) {
+    const number = request.options.slice(0, index + 1).filter(o => o.label === option.label).length;
+    return '对手的第 ' + number + ' 张' + (option.label.endsWith('手牌') ? '隐藏手牌' : '盖卡');
+  }
+  if (key === '极夜冠:牌顶' && id.startsWith('removed-slot-')) return `对手移出区的隐藏牌 · 选项 ${index + 1}`;
+  if (key === '配电室:开关' && option.label !== undefined && /^\d+$/.test(id)) return `${id} 号 · ${option.label}`;
+  if (option.label !== undefined) return option.label;
+  if (key === '礼盒:盲选手牌') return `对手的第 ${index + 1} 张隐藏手牌`;
+  if (key.endsWith(':乐谱')) {
+    const verse = Number(key.slice(4, 7)) - 142;
+    if (id === 'move' && verse >= 1 && verse <= 6) return `选择方向并移动 ${verse} 格`;
+    if (id === 'overload') return verse === 6 ? '获得本局过载' : '获得持续 3 次行动的过载';
+  }
+  return branches[key]?.[id] ?? seats[id] ?? words[id] ?? (/^-?\d+$|^[\p{Script=Han}，！。·／\s]+$/u.test(id) ? id : `选项 ${index + 1}`);
+}
+
+export function rollText(label, book, fallback = '骰子') {
+  if (!label) return fallback;
+  const match = /^(c\d{6})(?::(.*))?$/.exec(label);
+  if (!match) return label;
+  const [, id, action] = match;
+  const name = book.get(id)?.name ?? gift[id] ?? fortune[id];
+  return [name, action].filter(Boolean).join(' · ') || fallback;
+}
+
+export function requestText(request, book) {
+  if (request.key === '同时触发:发动') {
+    const candidates = request.options.filter(option => option.id !== 'skip').length;
+    if (candidates > 1) return '同时触发 · 选择先发动的效果';
+    return request.options.some(option => option.id === 'skip') ? '是否发动剩余效果？' : '确认发动剩余的必发效果';
+  }
+  if (prompts[request.key]) return prompts[request.key];
+  const source = activationCard(request, book);
+  if (source && request.key.includes(':')) return source.name + ' · ' + request.key.slice(request.key.indexOf(':') + 1);
+  return rollText(request.key, book, '选择效果');
+}
+export const dieText = ({faces, point}, index) => `第 ${index + 1} 枚 · ${faces} 面骰 · 当前 ${point} 点`;
+export const rejectionText = reason => ({'stale-request': '当前询问已结束', 'wrong-seat': '当前由另一方选择',
+  'presentation-request': '请等待当前询问显示', 'presentation-busy': '请等待当前演出完成'})[reason] ?? '当前答复不可用';
+export const cardBlockText = reason => ({rhythm: '音韵不足', sync: '同步值不足', gold: '金币不足',
+  range: '没有在发动距离内的目标', timing: '当前时点不可发动', waiting: '请等待当前操作或结算完成',
+  'free-use': '当前无法免费发动', condition: '当前未满足发动条件'})[reason] ?? '';
